@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Turkey Escape — Run, Gobble, Survive!</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #1d2b1f; height: 100%; overflow: hidden; }
+  #wrap { display: flex; align-items: center; justify-content: center; height: 100vh; }
+  canvas { background: #87ceeb; box-shadow: 0 0 40px rgba(0,0,0,.6); max-width: 100vw; max-height: 100vh; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+<script>
+"use strict";
+/* Turkey Escape — an original Thanksgiving chase game.
+   You are a turkey on the morning of Thanksgiving. The farmer is coming.
+   Run 1000m to the forest gate. Jump the ovens, duck the carving knives,
+   grab the corn, and do not let the farmer catch up.
+   Controls: Up / W / Space / Click = jump. Down / S = duck. R = restart.
+   No network requests, no external files. All art and sound made in code. */
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 960, H = 540;
+const GROUND = 470;
+const GOAL_DIST = 1000;
+
+const params = new URLSearchParams(location.search);
+const shot = params.get('shot'); // title | play | caught | escaped (screenshot helper)
+
+let state = 'title'; // title | play | caught | escaped
+let frame = 0, dist = 0, score = 0, lives = 3;
+let speed = 5, spawnT = 0, invT = 0, duckT = 0;
+let turkey = { x: 170, y: GROUND, vy: 0, onGround: true, run: 0 };
+let farmerX = 24;
+let obstacles = [], corns = [], clouds = [], trees = [], fencePosts = [];
+let shake = 0;
+let audio = null;
+
+function beep(f0, f1, dur, type, vol) {
+  try {
+    if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === 'suspended') audio.resume();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = type || 'sine'; o.frequency.setValueAtTime(f0, audio.currentTime);
+    o.frequency.exponentialRampToValueAtTime(Math.max(1, f1), audio.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.12, audio.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + dur);
+    o.connect(g); g.connect(audio.destination);
+    o.start(); o.stop(audio.currentTime + dur);
+  } catch (e) { /* sound is optional */ }
+}
+const sfxJump = () => beep(300, 620, 0.14, 'square', 0.07);
+const sfxCorn = () => { beep(880, 880, 0.07, 'sine', 0.10); setTimeout(() => beep(1320, 1320, 0.09, 'sine', 0.10), 70); };
+const sfxHit = () => beep(160, 60, 0.3, 'sawtooth', 0.14);
+const sfxWin = () => { [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => beep(f, f, 0.18, 'triangle', 0.12), i * 130)); };
+const sfxLose = () => { [400, 320, 240, 160].forEach((f, i) => setTimeout(() => beep(f, f, 0.2, 'sawtooth', 0.10), i * 150)); };
+
+function reset() {
+  state = 'play'; frame = 0; dist = 0; score = 0; lives = 3;
+  speed = 5; spawnT = 50; invT = 0; duckT = 0;
+  turkey = { x: 170, y: GROUND, vy: 0, onGround: true, run: 0 };
+  farmerX = 24; obstacles = []; corns = []; shake = 0;
+  clouds = []; trees = []; fencePosts = [];
+  for (let i = 0; i < 5; i++) clouds.push({ x: Math.random() * W, y: 30 + Math.random() * 110, s: 0.6 + Math.random() * 0.9 });
+  for (let i = 0; i < 8; i++) trees.push({ x: Math.random() * W, s: 0.7 + Math.random() * 0.6 });
+  for (let i = 0; i < 12; i++) fencePosts.push({ x: i * 90 });
+}
+function startGame() { reset(); }
+
+function jump() {
+  if (state === 'play' && turkey.onGround) { turkey.vy = -15.5; turkey.onGround = false; sfxJump(); }
+}
+function duck() { if (state === 'play') duckT = 14; }
+
+function hit() {
+  if (invT > 0 || state !== 'play') return;
+  lives--; invT = 90; shake = 10; farmerX += 58; sfxHit();
+  if (lives <= 0) { state = 'caught'; sfxLose(); }
+}
+function spawn() {
+  const r = Math.random();
+  if (r < 0.34) obstacles.push({ type: 'oven', x: W + 40, y: GROUND - 62, w: 74, h: 62 });
+  else if (r < 0.62) obstacles.push({ type: 'knife', x: W + 40, y: GROUND - 108, w: 66, h: 22, bob: Math.random() * 6.28 });
+  else if (r < 0.8) { // corn trail
+    const y = [GROUND - 30, GROUND - 110, GROUND - 170][Math.floor(Math.random() * 3)];
+    for (let i = 0; i < 4; i++) corns.push({ x: W + 40 + i * 44, y: y, got: false });
+  } else { // oven + knife combo, spaced so it is fair
+    obstacles.push({ type: 'oven', x: W + 40, y: GROUND - 62, w: 74, h: 62 });
+    obstacles.push({ type: 'knife', x: W + 260, y: GROUND - 108, w: 66, h: 22, bob: 0 });
+  }
+}
+function update() {
+  frame++;
+  if (state !== 'play') return;
+  speed = Math.min(11, 5 + dist / 260);
+  dist += speed * 0.045;
+  score = Math.floor(dist) + corns.filter(c => c.got).length * 10;
+  turkey.run += speed * 0.06;
+  // gravity
+  turkey.vy += 0.85; turkey.y += turkey.vy;
+  if (turkey.y >= GROUND) { turkey.y = GROUND; turkey.vy = 0; turkey.onGround = true; }
+  if (invT > 0) invT--;
+  if (duckT > 0) duckT--;
+  if (shake > 0) shake--;
+  // farmer pressure: drifts back when you run clean
+  if (frame % 150 === 0 && farmerX > 24) farmerX -= 18;
+  // spawn
+  spawnT -= speed;
+  if (spawnT <= 0) { spawn(); spawnT = 420 + Math.random() * 420; }
+  // move world
+  const dx = speed;
+  obstacles.forEach(o => { o.x -= dx; if (o.type === 'knife') o.bob += 0.09; });
+  corns.forEach(c => c.x -= dx);
+  obstacles = obstacles.filter(o => o.x > -120);
+  corns = corns.filter(c => c.x > -40);
+  clouds.forEach(c => { c.x -= dx * 0.15; if (c.x < -120) { c.x = W + 60; c.y = 30 + Math.random() * 110; } });
+  trees.forEach(t => { t.x -= dx * 0.5; if (t.x < -90) { t.x = W + 50; t.s = 0.7 + Math.random() * 0.6; } });
+  fencePosts.forEach(f => { f.x -= dx; if (f.x < -20) f.x += 12 * 90; });
+  // collisions
+  const tBox = turkeyBox();
+  obstacles.forEach(o => {
+    const oy = o.type === 'knife' ? o.y + Math.sin(o.bob) * 8 : o.y;
+    if (tBox.x < o.x + o.w && tBox.x + tBox.w > o.x && tBox.y < oy + o.h && tBox.y + tBox.h > oy) hit();
+  });
+  corns.forEach(c => {
+    if (!c.got && tBox.x < c.x + 26 && tBox.x + tBox.w > c.x && tBox.y < c.y + 26 && tBox.y + tBox.h > c.y) { c.got = true; sfxCorn(); }
+  });
+  // farmer catches up?
+  if (farmerX >= turkey.x - 52) { state = 'caught'; sfxLose(); }
+  // goal?
+  if (dist >= GOAL_DIST) { state = 'escaped'; sfxWin(); }
+}
+function turkeyBox() {
+  const ducking = duckT > 0;
+  const h = ducking ? 34 : 56;
+  return { x: turkey.x - 22, y: turkey.y - h, w: 52, h: h };
+}
+
+/* ---------- drawing ---------- */
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#7ec8f7'); g.addColorStop(0.55, '#cfeefb'); g.addColorStop(0.56, '#f7e8b0'); g.addColorStop(1, '#e8c87a');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // sun
+  ctx.fillStyle = '#ffd94d'; ctx.beginPath(); ctx.arc(830, 74, 42, 0, 7); ctx.fill();
+  ctx.fillStyle = '#fff3b0'; ctx.beginPath(); ctx.arc(830, 74, 30, 0, 7); ctx.fill();
+  // clouds
+  ctx.fillStyle = 'rgba(255,255,255,.92)';
+  clouds.forEach(c => {
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, 46 * c.s, 17 * c.s, 0, 0, 7);
+    ctx.ellipse(c.x + 30 * c.s, c.y + 5 * c.s, 34 * c.s, 14 * c.s, 0, 0, 7);
+    ctx.ellipse(c.x - 32 * c.s, c.y + 6 * c.s, 30 * c.s, 13 * c.s, 0, 0, 7);
+    ctx.fill();
+  });
+  // hills
+  ctx.fillStyle = '#8fbf6f';
+  ctx.beginPath(); ctx.moveTo(0, 400); ctx.quadraticCurveTo(240, 330, 480, 395); ctx.quadraticCurveTo(720, 445, 960, 380); ctx.lineTo(960, 470); ctx.lineTo(0, 470); ctx.fill();
+  ctx.fillStyle = '#79a95c';
+  ctx.beginPath(); ctx.moveTo(0, 430); ctx.quadraticCurveTo(300, 380, 620, 425); ctx.quadraticCurveTo(820, 450, 960, 415); ctx.lineTo(960, 470); ctx.lineTo(0, 470); ctx.fill();
+  // trees
+  trees.forEach(t => {
+    const x = t.x, s = t.s, by = 452;
+    ctx.fillStyle = '#6b4a2f'; ctx.fillRect(x - 5 * s, by - 46 * s, 10 * s, 46 * s);
+    ctx.fillStyle = '#2f7d32';
+    ctx.beginPath(); ctx.arc(x, by - 62 * s, 30 * s, 0, 7); ctx.fill();
+    ctx.fillStyle = '#388e3c';
+    ctx.beginPath(); ctx.arc(x - 18 * s, by - 48 * s, 20 * s, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.arc(x + 18 * s, by - 48 * s, 20 * s, 0, 7); ctx.fill();
+  });
+  // farmhouse far left, forest gate far right (goal flavour)
+  drawFarmhouse(70);
+  drawGate(900);
+  // fence
+  ctx.strokeStyle = '#8d6e63'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(0, 442); ctx.lineTo(W, 442); ctx.stroke();
+  ctx.fillStyle = '#8d6e63';
+  fencePosts.forEach(f => ctx.fillRect(f.x, 420, 8, 50));
+  // ground
+  ctx.fillStyle = '#c89b5a'; ctx.fillRect(0, GROUND, W, H - GROUND);
+  ctx.fillStyle = '#b98a48'; ctx.fillRect(0, GROUND, W, 6);
+  ctx.fillStyle = '#a87c3e';
+  for (let i = 0; i < 26; i++) { const x = (i * 97 + frame * speed * 0.4) % (W + 60) - 30; ctx.fillRect(x, GROUND + 26 + (i % 3) * 18, 26, 4); }
+}
+function drawFarmhouse(x) {
+  ctx.fillStyle = '#b3392e'; ctx.fillRect(x - 46, 392, 92, 78);
+  ctx.fillStyle = '#7e2720'; ctx.beginPath(); ctx.moveTo(x - 54, 394); ctx.lineTo(x, 352); ctx.lineTo(x + 54, 394); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.fillRect(x - 26, 416, 20, 20); ctx.fillRect(x + 8, 416, 20, 20);
+  ctx.fillStyle = '#5d4037'; ctx.fillRect(x - 9, 436, 18, 34);
+}
+function drawGate(x) {
+  ctx.fillStyle = '#4e342e';
+  ctx.fillRect(x - 34, 396, 10, 74); ctx.fillRect(x + 24, 396, 10, 74);
+  ctx.fillStyle = '#2e7d32';
+  ctx.beginPath(); ctx.arc(x - 34, 388, 26, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 34, 388, 26, 0, 7); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 13px Arial'; ctx.textAlign = 'center';
+  ctx.fillText('FOREST', x, 392);
+}
+function drawTurkey(x, y, opts) {
+  opts = opts || {};
+  const run = opts.run || 0, ducking = !!opts.duck, blink = (frame % 90 < 4);
+  ctx.save();
+  ctx.translate(x, y);
+  if (opts.flip) ctx.scale(-1, 1);
+  const legSwing = Math.sin(run) * 8;
+  // legs
+  ctx.strokeStyle = '#e65100'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-6, -8); ctx.lineTo(-6 + legSwing, 0); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(8, -8); ctx.lineTo(8 - legSwing, 0); ctx.stroke();
+  // tail feathers
+  const tailCols = ['#8d4a1f', '#b5651d', '#d98e32', '#a0522d', '#c97b2d'];
+  for (let i = 0; i < 5; i++) {
+    ctx.save(); ctx.translate(-24, -26); ctx.rotate(-0.7 + i * 0.35);
+    ctx.fillStyle = tailCols[i];
+    ctx.beginPath(); ctx.ellipse(0, -20, 8, 22, 0, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+  // body
+  ctx.fillStyle = '#6d4c2f';
+  ctx.beginPath(); ctx.ellipse(0, -28, 26, 22, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#8d6e4a';
+  ctx.beginPath(); ctx.ellipse(2, -22, 20, 15, 0, 0, 7); ctx.fill();
+  // wing
+  ctx.fillStyle = '#5a3a22';
+  ctx.beginPath(); ctx.ellipse(-4, -26, 16, 10, -0.5 + Math.sin(run * 1.4) * 0.25, 0, 7); ctx.fill();
+  // neck + head
+  const hy = ducking ? -44 : -52;
+  ctx.strokeStyle = '#c98a5a'; ctx.lineWidth = 9; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(16, -42); ctx.quadraticCurveTo(24, hy + 12, 22, hy); ctx.stroke();
+  ctx.fillStyle = '#d7a05a'; ctx.beginPath(); ctx.arc(24, hy - 6, 11, 0, 7); ctx.fill();
+  // wattle
+  ctx.fillStyle = '#d32f2f'; ctx.beginPath(); ctx.ellipse(30, hy + 4, 4, 7, 0.3, 0, 7); ctx.fill();
+  // beak
+  ctx.fillStyle = '#ff9800'; ctx.beginPath(); ctx.moveTo(33, hy - 8); ctx.lineTo(44, hy - 4); ctx.lineTo(33, hy - 1); ctx.fill();
+  // eye
+  ctx.fillStyle = blink ? '#000' : '#fff'; ctx.beginPath(); ctx.arc(27, hy - 9, 3.2, 0, 7); ctx.fill();
+  if (!blink) { ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(28, hy - 9, 1.6, 0, 7); ctx.fill(); }
+  // scared sweat drop when farmer close
+  if (opts.scared) {
+    ctx.fillStyle = '#4fc3f7';
+    ctx.beginPath(); ctx.ellipse(12, hy - 22, 4, 7, 0, 0, 7); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawFarmer(x) {
+  ctx.save(); ctx.translate(x, GROUND);
+  const run = frame * 0.22;
+  const sw = Math.sin(run) * 7;
+  // legs (overalls)
+  ctx.strokeStyle = '#3e5a80'; ctx.lineWidth = 7; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-4, -26); ctx.lineTo(-4 + sw, 0); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(6, -26); ctx.lineTo(6 - sw, 0); ctx.stroke();
+  // body (red plaid shirt)
+  ctx.fillStyle = '#c62828'; ctx.fillRect(-13, -58, 28, 34);
+  ctx.strokeStyle = '#7f0000'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(-13, -48); ctx.lineTo(15, -48); ctx.moveTo(-13, -38); ctx.lineTo(15, -38); ctx.stroke();
+  // arm + pitchfork
+  ctx.strokeStyle = '#c62828'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(10, -52); ctx.lineTo(30, -34); ctx.stroke();
+  ctx.strokeStyle = '#8d6e63'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(28, -72); ctx.lineTo(38, -22); ctx.stroke();
+  ctx.strokeStyle = '#cfd8dc'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(24, -74); ctx.lineTo(20, -84); ctx.moveTo(28, -74); ctx.lineTo(28, -86); ctx.moveTo(32, -74); ctx.lineTo(36, -84); ctx.stroke();
+  // head + straw hat
+  ctx.fillStyle = '#e8b88a'; ctx.beginPath(); ctx.arc(2, -66, 11, 0, 7); ctx.fill();
+  ctx.fillStyle = '#f7d774'; ctx.beginPath(); ctx.ellipse(2, -74, 22, 6, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#e8c15a'; ctx.beginPath(); ctx.ellipse(2, -78, 12, 7, 0, 0, 7); ctx.fill();
+  // angry eyes
+  ctx.strokeStyle = '#000'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(4, -68); ctx.lineTo(10, -66); ctx.moveTo(14, -68); ctx.lineTo(8, -66); ctx.stroke();
+  ctx.restore();
+}
+function drawOven(o) {
+  ctx.save(); ctx.translate(o.x, o.y);
+  ctx.fillStyle = '#37474f'; ctx.fillRect(0, 0, 74, 62);
+  ctx.fillStyle = '#546e7a'; ctx.fillRect(4, 4, 66, 20);
+  ctx.fillStyle = '#ff7043'; ctx.fillRect(10, 28, 54, 26);
+  ctx.fillStyle = '#ffcc80';
+  ctx.beginPath(); ctx.arc(20, 41, 5, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.arc(37, 41, 5, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.arc(54, 41, 5, 0, 7); ctx.fill();
+  ctx.fillStyle = '#eceff1'; ctx.font = 'bold 11px Arial'; ctx.textAlign = 'center';
+  ctx.fillText('OVEN', 37, 16);
+  ctx.fillStyle = '#ff5722';
+  ctx.beginPath(); ctx.moveTo(14, 0); ctx.quadraticCurveTo(20, -14, 26, 0); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(44, 0); ctx.quadraticCurveTo(50, -16, 56, 0); ctx.fill();
+  ctx.restore();
+}
+function drawKnife(o) {
+  const y = o.y + Math.sin(o.bob) * 8;
+  ctx.save(); ctx.translate(o.x, y);
+  ctx.fillStyle = '#b0bec5';
+  ctx.beginPath(); ctx.moveTo(0, 8); ctx.lineTo(44, 2); ctx.lineTo(62, 9); ctx.lineTo(44, 18); ctx.lineTo(0, 14); ctx.fill();
+  ctx.fillStyle = '#5d4037'; ctx.fillRect(-16, 4, 18, 12);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 10px Arial'; ctx.textAlign = 'center';
+  ctx.fillText('!', 62, 26);
+  ctx.restore();
+}
+function drawCorn(c) {
+  ctx.save(); ctx.translate(c.x, c.y);
+  ctx.fillStyle = '#ffb300';
+  ctx.beginPath(); ctx.ellipse(0, 0, 9, 13, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#ffca28';
+  for (let i = -1; i <= 1; i++) { ctx.fillRect(i * 5 - 1, -9, 2, 18); }
+  ctx.fillStyle = '#43a047';
+  ctx.beginPath(); ctx.ellipse(-8, 6, 6, 10, 0.6, 0, 7); ctx.fill();
+  ctx.restore();
+}
+function drawHUD() {
+  ctx.fillStyle = 'rgba(20,30,20,0.55)'; ctx.fillRect(0, 0, W, 44);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 19px Arial'; ctx.textAlign = 'left';
+  ctx.fillText('SCORE ' + score, 18, 30);
+  ctx.fillText('DIST ' + Math.floor(dist) + 'm / ' + GOAL_DIST + 'm', 220, 30);
+  ctx.fillText('SPEED ' + speed.toFixed(1), 520, 30);
+  ctx.textAlign = 'right';
+  let hearts = '';
+  for (let i = 0; i < 3; i++) hearts += i < lives ? '♥ ' : '♡ ';
+  ctx.fillStyle = '#ff5252'; ctx.fillText(hearts, W - 18, 30);
+  // progress bar to the forest
+  ctx.fillStyle = 'rgba(255,255,255,.35)'; ctx.fillRect(18, 50, 240, 8);
+  ctx.fillStyle = '#66bb6a'; ctx.fillRect(18, 50, 240 * Math.min(1, dist / GOAL_DIST), 8);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 11px Arial'; ctx.textAlign = 'left';
+  ctx.fillText('TO THE FOREST', 266, 58);
+}
+function drawTitle() {
+  drawBackground();
+  // big turkey mascot
+  drawTurkey(480, 330, { run: 0.6, scared: true });
+  ctx.fillStyle = 'rgba(20,30,20,0.45)'; ctx.fillRect(0, 60, W, 130);
+  ctx.fillStyle = '#ffeb3b'; ctx.font = 'bold 64px Arial'; ctx.textAlign = 'center';
+  ctx.fillText('TURKEY ESCAPE', W / 2, 122);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 22px Arial';
+  ctx.fillText('Thanksgiving morning. The farmer is coming. RUN!', W / 2, 164);
+  // instructions card
+  ctx.fillStyle = 'rgba(255,255,255,0.92)';
+  roundRect(250, 380, 460, 96, 14); ctx.fill();
+  ctx.fillStyle = '#333'; ctx.font = 'bold 17px Arial'; ctx.textAlign = 'center';
+  ctx.fillText('↑ / W / SPACE / CLICK  —  jump over the oven', W / 2, 410);
+  ctx.fillText('↓ / S  —  duck under the carving knife', W / 2, 436);
+  ctx.fillText('Grab corn for points. Reach 1000m to escape!', W / 2, 462);
+  // start button
+  const pulse = 1 + Math.sin(frame * 0.08) * 0.04;
+  ctx.save(); ctx.translate(W / 2, 512); ctx.scale(pulse, pulse);
+  ctx.fillStyle = '#2e7d32'; roundRect(-110, -22, 220, 44, 22); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 22px Arial'; ctx.textAlign = 'center';
+  ctx.fillText('▶  START RUN', 0, 8);
+  ctx.restore();
+}
+function drawEnd(escaped) {
+  drawBackground();
+  ctx.fillStyle = escaped ? 'rgba(20,60,20,0.55)' : 'rgba(60,10,10,0.55)';
+  ctx.fillRect(0, 0, W, H);
+  if (escaped) {
+    drawTurkey(480, 330, { run: 0.4 });
+    ctx.fillStyle = '#aeea00'; ctx.font = 'bold 58px Arial'; ctx.textAlign = 'center';
+    ctx.fillText('YOU ESCAPED!', W / 2, 120);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 22px Arial';
+    ctx.fillText('1000m to the forest — dinner is cancelled!', W / 2, 160);
+    ctx.fillText('Final score: ' + score + '  •  Corn: ' + corns.filter(c => c.got).length, W / 2, 196);
+  } else {
+    drawFarmer(330); drawTurkey(560, 330, { run: 0, scared: true });
+    ctx.fillStyle = '#ff8a80'; ctx.font = 'bold 58px Arial'; ctx.textAlign = 'center';
+    ctx.fillText('CAUGHT!', W / 2, 120);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 22px Arial';
+    ctx.fillText('The farmer got you at ' + Math.floor(dist) + 'm...', W / 2, 160);
+    ctx.fillText('Score: ' + score + '  •  Press R or click to try again', W / 2, 196);
+  }
+  ctx.fillStyle = '#2e7d32'; roundRect(W / 2 - 110, 380, 220, 48, 24); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 22px Arial'; ctx.textAlign = 'center';
+  ctx.fillText('↻  PLAY AGAIN', W / 2, 411);
+  ctx.font = 'bold 15px Arial'; ctx.fillStyle = '#ddd';
+  ctx.fillText('Turkey Escape — an original game. Happy Thanksgiving!', W / 2, 470);
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function draw() {
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+  if (state === 'title') { drawTitle(); }
+  else if (state === 'caught') { drawEnd(false); }
+  else if (state === 'escaped') { drawEnd(true); }
+  else {
+    drawBackground();
+    corns.forEach(c => { if (!c.got) drawCorn(c); });
+    obstacles.forEach(o => { if (o.type === 'oven') drawOven(o); else drawKnife(o); });
+    drawFarmer(farmerX);
+    const blink = invT > 0 && (frame % 8 < 4);
+    if (!blink) drawTurkey(turkey.x, turkey.y, { run: turkey.run, duck: duckT > 0, scared: farmerX > 90 });
+    drawHUD();
+  }
+  ctx.restore();
+}
+function loop() { update(); draw(); requestAnimationFrame(loop); }
+
+/* ---------- input ---------- */
+function pressStart() {
+  if (state === 'title') startGame();
+  else if (state === 'caught' || state === 'escaped') startGame();
+  else jump();
+}
+window.addEventListener('keydown', e => {
+  if (e.code === 'ArrowUp' || e.code === 'KeyW' || e.code === 'Space') { e.preventDefault(); if (state === 'play') jump(); else pressStart(); }
+  else if (e.code === 'ArrowDown' || e.code === 'KeyS') { e.preventDefault(); duck(); }
+  else if (e.code === 'KeyR') { if (state === 'caught' || state === 'escaped') startGame(); }
+  else if (e.code === 'Enter') { pressStart(); }
+});
+cv.addEventListener('mousedown', e => {
+  const r = cv.getBoundingClientRect();
+  const mx = (e.clientX - r.left) * (W / r.width), my = (e.clientY - r.top) * (H / r.height);
+  if (state === 'title') { if (mx > W / 2 - 110 && mx < W / 2 + 110 && my > 490 && my < 534) startGame(); else startGame(); }
+  else if (state === 'caught' || state === 'escaped') { if (mx > W / 2 - 110 && mx < W / 2 + 110 && my > 380 && my < 428) startGame(); }
+  else jump();
+});
+
+/* ---------- boot ---------- */
+reset();
+if (shot === 'play') {
+  state = 'play'; score = 120; dist = 340; lives = 3;
+  obstacles.push({ type: 'oven', x: 620, y: GROUND - 62, w: 74, h: 62 });
+  obstacles.push({ type: 'knife', x: 820, y: GROUND - 108, w: 66, h: 22, bob: 0 });
+  for (let i = 0; i < 3; i++) corns.push({ x: 480 + i * 44, y: GROUND - 110, got: false });
+} else if (shot === 'caught') {
+  state = 'caught'; score = 86; dist = 412; lives = 0;
+} else if (shot === 'escaped') {
+  state = 'escaped'; score = 1240; dist = 1000; lives = 2;
+  for (let i = 0; i < 3; i++) corns.push({ x: 200 + i * 44, y: GROUND - 110, got: true });
+} else { state = 'title'; }
+loop();
+</script>
+</body>
+</html>
